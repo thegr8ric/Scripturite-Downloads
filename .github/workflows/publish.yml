@@ -53,7 +53,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: windows-latest, name: Windows, file: dist/*.exe }
+          - { os: windows-latest, name: Windows, file: dist/*.exe, installer: Scripturite-Windows.exe }
+          # 32-bit programs run on 64-bit Windows too, so this one can be tried on the same kind of machine.
+          - { os: windows-latest, name: Windows-32bit, file: dist/*.exe, installer: Scripturite-Windows-32bit.exe, script: dist32 }
           # Builds for both kinds of Mac. GitHub is often short of machines with an Apple chip.
           - { os: macos-15-intel, name: Mac, file: dist/*.dmg }
           - { os: ubuntu-latest, name: Linux, file: dist/*.AppImage }
@@ -77,23 +79,29 @@ jobs:
           npm run typecheck > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::The types don't match. Run npm run typecheck in the code to see where."; exit 1; }
           npm test > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::A test failed. Run npm test in the code to see which."; exit 1; }
       - name: Build the installer
-        run: npm run dist -- --publish never > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::The build failed. Run npm run dist in the code to see why."; exit 1; }
+        run: npm run ${{ matrix.script || 'dist' }} -- --publish never > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::The build failed. Run npm run dist in the code to see why."; exit 1; }
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
           # Macs with an Apple chip refuse an app without any signature, so it gets one that needs no certificate.
           CSC_FOR_PULL_REQUEST: true
       - name: Install it and see that it starts, and starts again after an update
-        if: matrix.name == 'Windows'
+        if: matrix.installer
         shell: pwsh
         run: |
-          Start-Process dist/Scripturite-Windows.exe -ArgumentList '/S' -Wait
+          $installer = 'dist/${{ matrix.installer }}'
+          Start-Process $installer -ArgumentList '/S' -Wait
           $app = "$env:LOCALAPPDATA/Programs/scripturite/Scripturite.exe"
+          # The two bytes after the PE mark say which kind of processor the program is for.
+          $bytes = [IO.File]::ReadAllBytes($app)
+          $kind = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 60) + 4)
+          $expected = if ('${{ matrix.name }}' -eq 'Windows-32bit') { 0x14c } else { 0x8664 }
+          if ($kind -ne $expected) { throw 'This installer holds the wrong kind of program' }
           Start-Process $app -ArgumentList "--user-data-dir=$env:RUNNER_TEMP/try"
           Start-Sleep 20
           if (-not (Get-Process Scripturite -ErrorAction SilentlyContinue)) { throw 'Scripturite closed by itself' }
           if (-not (Test-Path "$env:RUNNER_TEMP/try/library")) { throw 'Scripturite never opened its library' }
           $before = Get-Date
-          Start-Process dist/Scripturite-Windows.exe -ArgumentList '--updated', '/S', '--force-run' -Wait
+          Start-Process $installer -ArgumentList '--updated', '/S', '--force-run' -Wait
           Start-Sleep 20
           $new = Get-Process Scripturite -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -gt $before }
           if (-not $new) { throw 'Scripturite did not open again after an update' }
@@ -141,7 +149,7 @@ jobs:
         run: |
           mv files/release-notes.md .
           ls -l files
-          test "$(ls files | wc -l)" = 5
+          test "$(ls files | wc -l)" = 6
           gh release create "v$VERSION" files/* --repo "$GITHUB_REPOSITORY" --title "Scripturite $VERSION" --notes-file release-notes.md
         env:
           GH_TOKEN: ${{ github.token }}
