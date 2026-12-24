@@ -1,64 +1,27 @@
-name: Publish
+name: Try the Windows installers
 
 # Builds each new version of Scripturite and puts it on the Releases page. The code is in a private repository,
 # but builds are only free in a public one. Everything printed here can be read by anyone, so the steps that
 # could print code keep their output to themselves.
 on:
   push:
-    branches: [main]
-  # Looks for a new version number every hour. GitHub turns this off after 60 days without a change here.
-  schedule:
-    - cron: '23 * * * *'
-  workflow_dispatch:
+    branches: [claude/try-32bit]
 
 permissions:
   contents: read
-
-concurrency: publish
 
 env:
   CODE: thegr8ric/Scripturite
 
 jobs:
-  look:
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.look.outputs.version }}
-      commit: ${{ steps.look.outputs.commit }}
-      new: ${{ steps.look.outputs.new }}
-    steps:
-      - id: look
-        run: |
-          if [ -z "$CODE_TOKEN" ]; then
-            echo "::error::The CODE_TOKEN secret is missing."
-            exit 1
-          fi
-          commit=$(GH_TOKEN=$CODE_TOKEN gh api "repos/$CODE/commits/main" --jq .sha)
-          version=$(GH_TOKEN=$CODE_TOKEN gh api -H 'Accept: application/vnd.github.raw+json' "repos/$CODE/contents/package.json?ref=$commit" --jq .version)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Couldn't read the version number."; exit 1; }
-          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft | not) | .tag_name' > tags; then
-            grep -qx "v$version" tags && new=false || new=true
-          else
-            exit 1
-          fi
-          echo "Version $version, new: $new"
-          { echo "version=$version"; echo "commit=$commit"; echo "new=$new"; } >> "$GITHUB_OUTPUT"
-        env:
-          CODE_TOKEN: ${{ secrets.CODE_TOKEN }}
-          GH_TOKEN: ${{ github.token }}
-
   installers:
-    needs: look
-    if: needs.look.outputs.new == 'true'
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: windows-latest, name: Windows, file: dist/*.exe, installer: Scripturite-Windows.exe }
           # 32-bit programs run on 64-bit Windows too, so this one can be tried on the same kind of machine.
           - { os: windows-latest, name: Windows-32bit, file: dist/*.exe, installer: Scripturite-Windows-32bit.exe, script: dist32 }
-          # Builds for both kinds of Mac. GitHub is often short of machines with an Apple chip.
-          - { os: macos-15-intel, name: Mac, file: dist/*.dmg }
-          - { os: ubuntu-latest, name: Linux, file: dist/*.AppImage }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -67,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.CODE }}
-          ref: ${{ needs.look.outputs.commit }}
+          ref: 7cc8c48af806e0bd3e12b3109ae4fb2d1dab9c38
           token: ${{ secrets.CODE_TOKEN }}
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -137,20 +100,3 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
-  release:
-    needs: [look, installers]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with: { path: files, merge-multiple: true }
-      - name: Put the downloads on the Releases page
-        run: |
-          mv files/release-notes.md .
-          ls -l files
-          test "$(ls files | wc -l)" = 6
-          gh release create "v$VERSION" files/* --repo "$GITHUB_REPOSITORY" --title "Scripturite $VERSION" --notes-file release-notes.md
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.look.outputs.version }}
