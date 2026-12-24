@@ -54,7 +54,8 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, name: Windows, file: dist/*.exe }
-          - { os: macos-latest, name: Mac, file: dist/*.dmg }
+          # Builds for both kinds of Mac. GitHub is often short of machines with an Apple chip.
+          - { os: macos-15-intel, name: Mac, file: dist/*.dmg }
           - { os: ubuntu-latest, name: Linux, file: dist/*.AppImage }
     runs-on: ${{ matrix.os }}
     defaults:
@@ -101,7 +102,9 @@ jobs:
         run: |
           codesign --verify --deep --strict dist/mac-arm64/Scripturite.app
           codesign --verify --deep --strict dist/mac/Scripturite.app
-          dist/mac-arm64/Scripturite.app/Contents/MacOS/Scripturite --user-data-dir="$RUNNER_TEMP/try" > "$RUNNER_TEMP/log" 2>&1 &
+          # Only the one for the chip of this machine can start here.
+          [ "$(uname -m)" = arm64 ] && folder=mac-arm64 || folder=mac
+          "dist/$folder/Scripturite.app/Contents/MacOS/Scripturite" --user-data-dir="$RUNNER_TEMP/try" > "$RUNNER_TEMP/log" 2>&1 &
           sleep 20
           kill $!
           test -d "$RUNNER_TEMP/try/library"
