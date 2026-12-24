@@ -1,0 +1,145 @@
+name: Publish
+
+# Builds each new version of Scripturite and puts it on the Releases page. The code is in a private repository,
+# but builds are only free in a public one. Everything printed here can be read by anyone, so the steps that
+# could print code keep their output to themselves.
+on:
+  push:
+    branches: [main]
+  # Looks for a new version number every hour. GitHub turns this off after 60 days without a change here.
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: publish
+
+env:
+  CODE: thegr8ric/Scripturite
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.look.outputs.version }}
+      commit: ${{ steps.look.outputs.commit }}
+      new: ${{ steps.look.outputs.new }}
+    steps:
+      - id: look
+        run: |
+          if [ -z "$CODE_TOKEN" ]; then
+            echo "::error::The CODE_TOKEN secret is missing."
+            exit 1
+          fi
+          commit=$(GH_TOKEN=$CODE_TOKEN gh api "repos/$CODE/commits/main" --jq .sha)
+          version=$(GH_TOKEN=$CODE_TOKEN gh api -H 'Accept: application/vnd.github.raw+json' "repos/$CODE/contents/package.json?ref=$commit" --jq .version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Couldn't read the version number."; exit 1; }
+          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft | not) | .tag_name' > tags; then
+            grep -qx "v$version" tags && new=false || new=true
+          else
+            exit 1
+          fi
+          echo "Version $version, new: $new"
+          { echo "version=$version"; echo "commit=$commit"; echo "new=$new"; } >> "$GITHUB_OUTPUT"
+        env:
+          CODE_TOKEN: ${{ secrets.CODE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+
+  installers:
+    needs: look
+    if: needs.look.outputs.new == 'true'
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, name: Windows, file: dist/*.exe }
+          - { os: macos-latest, name: Mac, file: dist/*.dmg }
+          - { os: ubuntu-latest, name: Linux, file: dist/*.AppImage }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CODE }}
+          ref: ${{ needs.look.outputs.commit }}
+          token: ${{ secrets.CODE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - name: Test
+        if: matrix.name == 'Linux'
+        run: |
+          npm run typecheck > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::The types don't match. Run npm run typecheck in the code to see where."; exit 1; }
+          npm test > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::A test failed. Run npm test in the code to see which."; exit 1; }
+      - name: Build the installer
+        run: npm run dist -- --publish never > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::The build failed. Run npm run dist in the code to see why."; exit 1; }
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+          # Macs with an Apple chip refuse an app without any signature, so it gets one that needs no certificate.
+          CSC_FOR_PULL_REQUEST: true
+      - name: Install it and see that it starts, and starts again after an update
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process dist/Scripturite-Windows.exe -ArgumentList '/S' -Wait
+          $app = "$env:LOCALAPPDATA/Programs/scripturite/Scripturite.exe"
+          Start-Process $app -ArgumentList "--user-data-dir=$env:RUNNER_TEMP/try"
+          Start-Sleep 20
+          if (-not (Get-Process Scripturite -ErrorAction SilentlyContinue)) { throw 'Scripturite closed by itself' }
+          if (-not (Test-Path "$env:RUNNER_TEMP/try/library")) { throw 'Scripturite never opened its library' }
+          $before = Get-Date
+          Start-Process dist/Scripturite-Windows.exe -ArgumentList '--updated', '/S', '--force-run' -Wait
+          Start-Sleep 20
+          $new = Get-Process Scripturite -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -gt $before }
+          if (-not $new) { throw 'Scripturite did not open again after an update' }
+      - name: Check the signature and see that it starts
+        if: matrix.name == 'Mac'
+        run: |
+          codesign --verify --deep --strict dist/mac-arm64/Scripturite.app
+          codesign --verify --deep --strict dist/mac/Scripturite.app
+          dist/mac-arm64/Scripturite.app/Contents/MacOS/Scripturite --user-data-dir="$RUNNER_TEMP/try" > "$RUNNER_TEMP/log" 2>&1 &
+          sleep 20
+          kill $!
+          test -d "$RUNNER_TEMP/try/library"
+      # Anyone can download these, so only the installers and the words for the page may be in them.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Scripturite-${{ matrix.name }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 5
+      - name: Gather the words for the page
+        if: matrix.name == 'Linux'
+        run: |
+          mkdir page
+          cp docs/release-notes.md page/
+          cp "resources/Setup guide.pdf" page/Scripturite-Guide.pdf
+      - if: matrix.name == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: page
+          path: page
+          if-no-files-found: error
+          retention-days: 5
+
+  release:
+    needs: [look, installers]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      - name: Put the downloads on the Releases page
+        run: |
+          mv files/release-notes.md .
+          ls -l files
+          test "$(ls files | wc -l)" = 5
+          gh release create "v$VERSION" files/* --repo "$GITHUB_REPOSITORY" --title "Scripturite $VERSION" --notes-file release-notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.look.outputs.version }}
